@@ -1,0 +1,93 @@
+name: Generate TTS shard
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system and Python dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg wget libsndfile1
+          python -m pip install -q --upgrade pip
+          python -m pip install -q "numpy>=1.24.0,<2.0" PyYAML tqdm
+
+      - name: Download Piper binary
+        run: |
+          set -euo pipefail
+          mkdir -p training/piper_binary
+          if [ ! -x training/piper_binary/piper/piper ]; then
+            wget -q -O training/piper_binary/piper_linux_x86_64.tar.gz https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz
+            tar -xzf training/piper_binary/piper_linux_x86_64.tar.gz -C training/piper_binary
+            rm -f training/piper_binary/piper_linux_x86_64.tar.gz
+            chmod +x training/piper_binary/piper/piper
+          fi
+          test -x training/piper_binary/piper/piper
+
+      - name: Generate TTS shard
+        env:
+          SHARD_ID: ${{ github.event.repository.name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          chmod +x run_mww.sh
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          python progress.py running || true
+          git add progress.json
+          git commit -m "progress: running [skip ci]" || true
+          git push || true
+
+          ./run_mww.sh --config shard.yaml --phase voices
+
+          set +e
+          ./run_mww.sh --config shard.yaml --phase generate > generate.log 2>&1 &
+          GEN_PID=$!
+          while kill -0 "$GEN_PID" 2>/dev/null; do
+            python progress.py running || true
+            git add progress.json
+            git commit -m "progress: update [skip ci]" || true
+            git push || true
+            sleep 60
+          done
+          wait "$GEN_PID"
+          CODE=$?
+          set -e
+
+          if [ "$CODE" -ne 0 ]; then
+            python progress.py failed || true
+            git add progress.json
+            git commit -m "progress: failed [skip ci]" || true
+            git push || true
+            tail -n 100 generate.log
+            exit "$CODE"
+          fi
+
+          python progress.py success || true
+          git add progress.json
+          git commit -m "progress: success [skip ci]" || true
+          git push || true
+
+      - name: Upload WAV artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tts-shard-${{ github.run_id }}
+          path: training/output/**/*.wav
+          if-no-files-found: warn
+          retention-days: 30
