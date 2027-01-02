@@ -43,6 +43,7 @@ import random
 import shutil
 import subprocess
 import sys
+import threading
 import types
 import uuid
 import zipfile
@@ -198,28 +199,130 @@ def _is_latin(text: str) -> bool:
     return total > 0 and latin / total > 0.5
 
 
-def synthesize_clip(phrase: str, voice_onnx: str, out_path: Path,
-                    length_scale: float = 1.0, noise_scale: float = 0.667,
-                    noise_w: float = 0.8) -> bool:
-    """Call Piper binary to synthesize one WAV clip. Returns True on success."""
-    import scipy.io.wavfile as wavfile
-    import scipy.signal
+_PIPER_TTS_STATE = {"ready": None}
+_PIPER_TTS_VOICES = {}
+_PIPER_TTS_LOCK = threading.Lock()
 
+
+def _ensure_piper_tts() -> bool:
+    """Install the modern piper_tts package on first use.
+
+    The old standalone C++ piper binary (2023.11.14) cannot load the current
+    piper-voices models (new multi-codepoint phoneme id maps), so synthesis
+    goes through the piper-tts Python package instead.
+    """
+    if _PIPER_TTS_STATE["ready"] is not None:
+        return _PIPER_TTS_STATE["ready"]
+    with _PIPER_TTS_LOCK:
+        if _PIPER_TTS_STATE["ready"] is not None:
+            return _PIPER_TTS_STATE["ready"]
+        try:
+            import piper_tts  # noqa: F401
+            _PIPER_TTS_STATE["ready"] = True
+            return True
+        except Exception:
+            pass
+    log.info("piper_tts missing — installing piper-tts==1.9.3")
+    r = subprocess.run(
+        [PYTHON, "-m", "pip", "install", "-q", "piper-tts==1.9.3"],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        log.warning("pip install piper-tts failed rc=%s: %s",
+                    r.returncode, (r.stderr or "")[-500:])
+    try:
+        import piper_tts  # noqa: F401
+        ready = True
+    except Exception as exc:
+        log.warning("piper_tts import failed after install: %r", exc)
+        ready = False
+    with _PIPER_TTS_LOCK:
+        _PIPER_TTS_STATE["ready"] = ready
+    return ready
+
+
+def _get_tts_voice(voice_onnx: str):
+    with _PIPER_TTS_LOCK:
+        voice = _PIPER_TTS_VOICES.get(voice_onnx)
+        if voice is None:
+            from piper_tts import PiperVoice
+            voice = PiperVoice.load(str(voice_onnx))
+            _PIPER_TTS_VOICES[voice_onnx] = voice
+        return voice
+
+
+def _synth_tts_py(phrase: str, voice_onnx: str, out_path: Path,
+                  length_scale: float, noise_scale: float, noise_w: float) -> bool:
+    import wave
+    from piper_tts import SynthesisConfig
+
+    voice = _get_tts_voice(voice_onnx)
+    syn = SynthesisConfig(
+        length_scale=length_scale,
+        noise_scale=noise_scale,
+        noise_w_scale=noise_w,
+    )
+    with wave.open(str(out_path), "wb") as wf:
+        voice.synthesize_wav(phrase, wf, syn_config=syn)
+    return out_path.exists() and out_path.stat().st_size > 44
+
+
+def _synth_binary(phrase: str, voice_onnx: str, out_path: Path,
+                  length_scale: float, noise_scale: float, noise_w: float) -> bool:
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = (
         str(PIPER_BIN_DIR.resolve()) + ":" + env.get("LD_LIBRARY_PATH", "")
     )
     env["ESPEAK_DATA_PATH"] = str(PIPER_ESPEAK.resolve())
 
-    result = subprocess.run(
-        [str(PIPER_BIN.resolve()), "--model", str(voice_onnx),
-         "--output_file", str(out_path),
-         "--length_scale", str(length_scale),
-         "--noise_scale", str(noise_scale),
-         "--noise_w", str(noise_w)],
-        input=phrase, text=True, capture_output=True, env=env,
-    )
+    cmd = [
+        str(PIPER_BIN.resolve()), "--model", str(voice_onnx),
+        "--output_file", str(out_path),
+        "--length_scale", str(length_scale),
+        "--noise_scale", str(noise_scale),
+        "--noise_w", str(noise_w),
+    ]
+    try:
+        result = subprocess.run(
+            cmd, input=phrase, text=True, capture_output=True, env=env,
+            timeout=45,
+        )
+    except subprocess.TimeoutExpired:
+        log.warning("piper binary TIMEOUT 45s phrase=%r voice=%s",
+                    phrase, Path(voice_onnx).name)
+        return False
+    except Exception as exc:
+        log.warning("piper spawn error: %r", exc)
+        return False
     if result.returncode != 0 or not out_path.exists() or out_path.stat().st_size <= 44:
+        size = out_path.stat().st_size if out_path.exists() else -1
+        log.warning("piper binary fail rc=%s size=%s phrase=%r voice=%s stderr=%r",
+                    result.returncode, size, phrase, Path(voice_onnx).name,
+                    (result.stderr or "")[-400:])
+        return False
+    return True
+
+
+def synthesize_clip(phrase: str, voice_onnx: str, out_path: Path,
+                    length_scale: float = 1.0, noise_scale: float = 0.667,
+                    noise_w: float = 0.8) -> bool:
+    """Synthesize one WAV clip via piper-tts (Python), fallback to old binary."""
+    import scipy.io.wavfile as wavfile
+    import scipy.signal
+
+    ok = False
+    if _ensure_piper_tts():
+        try:
+            ok = _synth_tts_py(phrase, voice_onnx, out_path,
+                               length_scale, noise_scale, noise_w)
+        except Exception as exc:
+            log.warning("piper_tts synth error phrase=%r voice=%s: %r",
+                        phrase, Path(voice_onnx).name, exc)
+            ok = False
+    if not ok:
+        ok = _synth_binary(phrase, voice_onnx, out_path,
+                           length_scale, noise_scale, noise_w)
+    if not ok:
         return False
 
     # Resample to 16 kHz if the voice model outputs a different rate
@@ -660,6 +763,7 @@ def _generate_clips(phrases: list, voice_files: list, n_total: int,
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
     generated, idx = 0, 0
+    failures = 0
     pbar = tqdm(total=remaining, desc=desc, unit="clip")
 
     def _submit(pool):
@@ -678,7 +782,15 @@ def _generate_clips(phrases: list, voice_files: list, n_total: int,
             for fut in done:
                 if fut.result():
                     generated += 1
+                    failures = 0
                     pbar.update(1)
+                else:
+                    failures += 1
+                    if failures >= 10 and generated == 0:
+                        pbar.close()
+                        raise RuntimeError(
+                            f"piper failed {failures} times in a row for {desc} — aborting"
+                        )
                 if generated + len(pending) < remaining:
                     pending.add(_submit(pool))
 
